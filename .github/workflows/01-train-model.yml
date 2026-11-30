@@ -1,0 +1,101 @@
+name: 01 - Initial Training (Model A)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  train-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Generate datasets
+        run: python -m data.generate_data
+
+      - name: Run automated tests
+        run: python -m pytest -v
+
+      # STUDENT TASK 1A:
+      # Train Model A with data/train_A.csv. Save the model and its training
+      # metrics inside artifacts/deployed_model/.
+      - name: Train Model A
+        run: |
+          python -m app.train \
+            --train data/train_A.csv \
+            --model artifacts/deployed_model/model.joblib \
+            --metrics artifacts/deployed_model/training_metrics.json \
+            --version A
+
+      # STUDENT TASK 1B:
+      # Evaluate the model on data/test_A.csv. Save the evaluation metrics.
+      - name: Evaluate Model A on Test A
+        run: |
+          python -m app.predict \
+            --model artifacts/deployed_model/model.joblib \
+            --data data/test_A.csv \
+            --metrics artifacts/deployed_model/evaluation_test_A.json
+
+      # STUDENT TASK 1C:
+      # Run scripts/quality_gate.py against the evaluation metrics.
+      # Use accuracy and F1 thresholds of 0.80 for Model A.
+      - name: Apply Model A quality gate
+        env:
+          MODEL_METRICS_FILE: artifacts/deployed_model/evaluation_test_A.json
+          ACCURACY_THRESHOLD: "0.80"
+          F1_THRESHOLD: "0.80"
+        run: |
+          python scripts/quality_gate.py | tee artifacts/quality_gate_model_A.txt
+          {
+            echo "## Pipeline 1 - Model A"
+            echo ""
+            echo '```text'
+            cat artifacts/quality_gate_model_A.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Metadata travels with the model, so later runs can tell where it came from.
+      - name: Write model metadata
+        run: |
+          python - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          metadata = {
+              "model_version": "A",
+              "trained_on": "data/train_A.csv",
+              "evaluated_on": "data/test_A.csv",
+              "accuracy_threshold": 0.80,
+              "f1_threshold": 0.80,
+              "source_workflow": os.environ["GITHUB_WORKFLOW"],
+              "source_run_id": os.environ["GITHUB_RUN_ID"],
+              "commit": os.environ["GITHUB_SHA"],
+              "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+          }
+          with open("artifacts/deployed_model/metadata.json", "w") as f:
+              json.dump(metadata, f, indent=2)
+          print(json.dumps(metadata, indent=2))
+          PY
+
+      # STUDENT TASK 1D:
+      # Upload the approved model directory as an artifact named deployed-model.
+      # Pipeline 2 and Pipeline 3 must use this exact artifact name.
+      - name: Publish Model A artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployed-model
+          path: artifacts/deployed_model/
+          if-no-files-found: error

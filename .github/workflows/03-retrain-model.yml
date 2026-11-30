@@ -1,0 +1,129 @@
+name: 03 - Retraining and Redeployment (Model B)
+
+on:
+  workflow_dispatch:
+    inputs:
+      monitoring_run_id:
+        description: Run ID of Pipeline 2 that detected drift (passed automatically)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  retrain-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      # STUDENT TASK 3A:
+      # Download the monitoring-report artifact from the Pipeline 2 run
+      # identified by inputs.monitoring_run_id. Verify that its report says
+      # drift_detected is true. Fail otherwise.
+      - name: Download and verify monitoring report
+        env:
+          MONITORING_RUN_ID: ${{ inputs.monitoring_run_id }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh run download "$MONITORING_RUN_ID" --name monitoring-report --dir artifacts/monitoring
+          echo "Monitoring report from run $MONITORING_RUN_ID:"
+          cat artifacts/monitoring/monitoring_report.json
+          echo ""
+          if jq -e '.drift_detected == true' artifacts/monitoring/monitoring_report.json > /dev/null; then
+            echo "Drift confirmed by the monitoring report. Retraining is justified."
+          else
+            echo "ERROR: the monitoring report does not say drift_detected = true. Refusing to retrain."
+            exit 1
+          fi
+
+      - name: Generate updated datasets
+        run: python -m data.generate_data
+
+      - name: Run automated tests
+        run: python -m pytest -v
+
+      # STUDENT TASK 3B:
+      # Train Model B using data/train_AB.csv and save its model and metrics
+      # to artifacts/deployed_model/.
+      - name: Train Model B
+        run: |
+          python -m app.train \
+            --train data/train_AB.csv \
+            --model artifacts/deployed_model/model.joblib \
+            --metrics artifacts/deployed_model/training_metrics.json \
+            --version B
+
+      # STUDENT TASK 3C:
+      # Evaluate Model B on the independent data/test_C.csv dataset.
+      - name: Evaluate Model B on Test C
+        run: |
+          python -m app.predict \
+            --model artifacts/deployed_model/model.joblib \
+            --data data/test_C.csv \
+            --metrics artifacts/deployed_model/evaluation_test_C.json
+
+      # STUDENT TASK 3D:
+      # Apply scripts/quality_gate.py with accuracy and F1 thresholds of 0.70.
+      # Publish nothing if the quality gate fails.
+      - name: Apply Model B quality gate
+        env:
+          MODEL_METRICS_FILE: artifacts/deployed_model/evaluation_test_C.json
+          ACCURACY_THRESHOLD: "0.70"
+          F1_THRESHOLD: "0.70"
+        run: |
+          # If the gate exits non-zero the step fails, so the upload step below is skipped.
+          python scripts/quality_gate.py | tee artifacts/quality_gate_model_B.txt
+          {
+            echo "## Pipeline 3 - Model B"
+            echo ""
+            echo '```text'
+            cat artifacts/quality_gate_model_B.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Write model metadata
+        env:
+          MONITORING_RUN_ID: ${{ inputs.monitoring_run_id }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          metadata = {
+              "model_version": "B",
+              "trained_on": "data/train_AB.csv",
+              "evaluated_on": "data/test_C.csv",
+              "accuracy_threshold": 0.70,
+              "f1_threshold": 0.70,
+              "triggered_by_monitoring_run_id": os.environ["MONITORING_RUN_ID"],
+              "source_workflow": os.environ["GITHUB_WORKFLOW"],
+              "source_run_id": os.environ["GITHUB_RUN_ID"],
+              "commit": os.environ["GITHUB_SHA"],
+              "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+          }
+          with open("artifacts/deployed_model/metadata.json", "w") as f:
+              json.dump(metadata, f, indent=2)
+          print(json.dumps(metadata, indent=2))
+          PY
+
+      # STUDENT TASK 3E:
+      # Upload artifacts/deployed_model as deployed-model. This replaces
+      # Model A as the latest published model for subsequent monitoring runs.
+      - name: Publish Model B artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployed-model
+          path: artifacts/deployed_model/
+          if-no-files-found: error

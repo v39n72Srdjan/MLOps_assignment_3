@@ -1,0 +1,198 @@
+name: 02 - Monitoring and Drift Detection
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Choose which production-data scenario to evaluate
+        type: choice
+        required: true
+        default: normal
+        options:
+          - normal
+          - drift
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    outputs:
+      drift_detected: ${{ steps.drift.outputs.drift_detected }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      # STUDENT TASK 2A:
+      # Find the latest successful run of Pipeline 1 OR Pipeline 3 on this
+      # branch. Find its unexpired deployed-model artifact and download it.
+      # Keep the source run ID available for the monitoring report.
+      - name: Find and download the current model artifact
+        id: model
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # Successful runs of Pipeline 1 and Pipeline 3 on this branch, newest first.
+          {
+            gh run list --workflow 01-train-model.yml --branch "$BRANCH" \
+              --status success --limit 30 --json databaseId,createdAt,workflowName
+            gh run list --workflow 03-retrain-model.yml --branch "$BRANCH" \
+              --status success --limit 30 --json databaseId,createdAt,workflowName
+          } | jq -s 'add | sort_by(.createdAt) | reverse' > candidate_runs.json
+
+          echo "Candidate model-producing runs (newest first):"
+          jq -r '.[] | "  run \(.databaseId)  \(.createdAt)  \(.workflowName)"' candidate_runs.json
+
+          SOURCE_RUN_ID=""
+          SOURCE_WORKFLOW=""
+          for RUN_ID in $(jq -r '.[].databaseId' candidate_runs.json); do
+            # Only use a run whose deployed-model artifact still exists (not expired).
+            FOUND=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" \
+              --jq '[.artifacts[] | select(.name == "deployed-model" and .expired == false)] | length')
+            if [ "$FOUND" -gt 0 ]; then
+              SOURCE_RUN_ID="$RUN_ID"
+              SOURCE_WORKFLOW=$(jq -r --argjson id "$RUN_ID" '.[] | select(.databaseId == $id) | .workflowName' candidate_runs.json)
+              break
+            fi
+          done
+
+          if [ -z "$SOURCE_RUN_ID" ]; then
+            echo "ERROR: no successful run with an unexpired deployed-model artifact found on branch $BRANCH."
+            echo "Run Pipeline 1 first (push to main)."
+            exit 1
+          fi
+
+          echo "Using deployed-model from run $SOURCE_RUN_ID ($SOURCE_WORKFLOW)"
+          gh run download "$SOURCE_RUN_ID" --name deployed-model --dir artifacts/deployed_model
+          ls -l artifacts/deployed_model
+          echo "source_run_id=$SOURCE_RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "source_workflow=$SOURCE_WORKFLOW" >> "$GITHUB_OUTPUT"
+          echo "Model artifact source: run $SOURCE_RUN_ID ($SOURCE_WORKFLOW)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate production datasets
+        run: python -m data.generate_data
+
+      # STUDENT TASK 2B:
+      # Use the workflow_dispatch input to select the dataset:
+      # normal -> data/test_A.csv; drift -> data/test_B.csv.
+      # Evaluate the downloaded model and save metrics to
+      # artifacts/monitor_metrics.json.
+      - name: Evaluate the current model on production data
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          case "$SCENARIO" in
+            normal) DATA_FILE=data/test_A.csv ;;
+            drift)  DATA_FILE=data/test_B.csv ;;
+            *) echo "ERROR: unknown scenario '$SCENARIO'"; exit 1 ;;
+          esac
+          echo "Scenario: $SCENARIO -> $DATA_FILE"
+          echo "DATA_FILE=$DATA_FILE" >> "$GITHUB_ENV"
+          python -m app.predict \
+            --model artifacts/deployed_model/model.joblib \
+            --data "$DATA_FILE" \
+            --metrics artifacts/monitor_metrics.json
+
+      # STUDENT TASK 2C:
+      # Complete scripts/check_drift.py and call it here.
+      # Map exit code 0 to drift_detected=false and exit code 10 to true.
+      # Any other exit code must fail the job. Create a JSON report at
+      # artifacts/monitoring_report.json.
+      - name: Detect performance degradation
+        id: drift
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+          SOURCE_RUN_ID: ${{ steps.model.outputs.source_run_id }}
+          SOURCE_WORKFLOW: ${{ steps.model.outputs.source_workflow }}
+          BASELINE_ACCURACY: "0.892"
+          ALLOWED_ACCURACY_DROP: "0.10"
+        run: |
+          # check_drift.py uses exit code 10 for "drift detected" - that is a normal
+          # decision, not a failure, so the shell must not stop on it.
+          set +e
+          python scripts/check_drift.py | tee artifacts/drift_check.txt
+          CODE=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$CODE" -eq 0 ]; then
+            DRIFT=false
+          elif [ "$CODE" -eq 10 ]; then
+            DRIFT=true
+          else
+            echo "ERROR: check_drift.py failed with exit code $CODE"
+            exit "$CODE"
+          fi
+          echo "drift_detected=$DRIFT" >> "$GITHUB_OUTPUT"
+          export DRIFT_DETECTED="$DRIFT"
+
+          python - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          metrics = json.load(open("artifacts/monitor_metrics.json"))
+          baseline = float(os.environ["BASELINE_ACCURACY"])
+          drop = float(os.environ["ALLOWED_ACCURACY_DROP"])
+          report = {
+              "scenario": os.environ["SCENARIO"],
+              "dataset": os.environ["DATA_FILE"],
+              "monitored_model_run_id": os.environ["SOURCE_RUN_ID"],
+              "monitored_model_workflow": os.environ["SOURCE_WORKFLOW"],
+              "current_accuracy": metrics["accuracy"],
+              "current_f1": metrics["f1"],
+              "baseline_accuracy": baseline,
+              "allowed_accuracy_drop": drop,
+              "drift_threshold": round(baseline - drop, 6),
+              "drift_detected": os.environ["DRIFT_DETECTED"] == "true",
+              "monitoring_run_id": os.environ["GITHUB_RUN_ID"],
+              "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+          }
+          with open("artifacts/monitoring_report.json", "w") as f:
+              json.dump(report, f, indent=2)
+          print(json.dumps(report, indent=2))
+          PY
+
+          {
+            echo "## Pipeline 2 - Monitoring ($SCENARIO)"
+            echo ""
+            echo '```text'
+            cat artifacts/drift_check.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # STUDENT TASK 2D:
+      # Upload artifacts/monitoring_report.json as monitoring-report.
+      - name: Publish monitoring report
+        uses: actions/upload-artifact@v7
+        with:
+          name: monitoring-report
+          path: artifacts/monitoring_report.json
+          if-no-files-found: error
+
+      # STUDENT TASK 2E:
+      # Only when drift_detected is true, automatically dispatch
+      # 03-retrain-model.yml. Pass this monitoring run ID as input
+      # monitoring_run_id: ${{ github.run_id }}.
+      # Do not dispatch Pipeline 3 for the normal scenario.
+      - name: Trigger Pipeline 3 only when drift is detected
+        if: steps.drift.outputs.drift_detected == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run 03-retrain-model.yml \
+            --ref "${{ github.ref_name }}" \
+            -f monitoring_run_id="${{ github.run_id }}"
+          echo "Pipeline 3 dispatched with monitoring_run_id=${{ github.run_id }}"
+          echo "**Pipeline 3 was dispatched automatically** (monitoring run ${{ github.run_id }})." >> "$GITHUB_STEP_SUMMARY"
